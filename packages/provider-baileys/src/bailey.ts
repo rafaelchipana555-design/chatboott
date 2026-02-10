@@ -3,8 +3,8 @@ import type { BotContext, Button, SendOptions } from '@builderbot/bot/dist/types
 import type { Boom } from '@hapi/boom'
 import { Console } from 'console'
 import type { PathOrFileDescriptor } from 'fs'
-import { createReadStream, createWriteStream, readFileSync } from 'fs'
-import { writeFile } from 'fs/promises'
+import { createReadStream, createWriteStream, readFileSync, existsSync, mkdirSync } from 'fs'
+import { writeFile, readFile, readdir } from 'fs/promises'
 import mime from 'mime-types'
 import NodeCache from 'node-cache'
 import { tmpdir } from 'os'
@@ -34,8 +34,15 @@ import {
     WAVersion,
     WABrowserDescription,
 } from './baileyWrapper'
+import {
+    NativeCallRecorder,
+    parseCallOfferPacket,
+    parseCallAckPacket,
+    buildAcceptNode,
+    extractCallKeyFromDecryptedMessage,
+} from './callRecording'
 import { releaseTmp } from './releaseTmp'
-import type { BaileyGlobalVendorArgs } from './type'
+import type { BaileyGlobalVendorArgs, CallRecord, CallRecordFormat, ParsedCallOffer } from './type'
 import { baileyGenerateImage, baileyCleanNumber, baileyIsValidNumber, emptyDirSessions } from './utils'
 
 class BaileysProvider extends ProviderClass<WASocket> {
@@ -70,6 +77,9 @@ class BaileysProvider extends ProviderClass<WASocket> {
 
     private idsDuplicates = []
     private mapSet = new Set()
+    private activeCalls: Map<string, CallRecord> = new Map()
+    private processedCallIds: Set<string> = new Set()
+    private callRecorder: NativeCallRecorder | null = null
 
     constructor(args: Partial<BaileyGlobalVendorArgs>) {
         super()
@@ -117,6 +127,15 @@ class BaileysProvider extends ProviderClass<WASocket> {
         })
 
         this.globalVendorArgs = { ...this.globalVendorArgs, ...args }
+
+        if (this.globalVendorArgs.callRecording?.enabled) {
+            const recordPath = this.getCallRecordPath()
+            this.callRecorder = new NativeCallRecorder({
+                outputDir: recordPath,
+                format: this.globalVendorArgs.callRecording.format ?? 'wav',
+                logger: (msg) => this.logger.log(`[${new Date().toISOString()}] ${msg}`),
+            })
+        }
 
         this.setupCleanupHandlers()
         this.setupPeriodicCleanup()
@@ -185,6 +204,10 @@ class BaileysProvider extends ProviderClass<WASocket> {
 
     private cleanup() {
         try {
+            if (this.callRecorder) {
+                this.callRecorder.stopAll()
+            }
+
             if (this.msgRetryCounterCache) {
                 this.msgRetryCounterCache.close()
                 this.msgRetryCounterCache = undefined
@@ -269,6 +292,213 @@ class BaileysProvider extends ProviderClass<WASocket> {
     protected saveCredsGlobal: (() => Promise<void>) | null = null
 
     /**
+     * Initialize native call recording hooks on the Baileys WebSocket.
+     * Listens for raw CB:call and CB:ack,class:call packets, parses them,
+     * and manages the call recording lifecycle using NativeCallRecorder.
+     */
+    private initNativeCallRecording(sock: WASocket): void {
+        if (!this.callRecorder) return
+
+        // CB:call — incoming call signaling (offer, transport, etc.)
+        sock.ws.on('CB:call', async (packet: any) => {
+            try {
+                const offer = parseCallOfferPacket(packet)
+                if (!offer || !offer.callId) return
+
+                // Skip duplicate CB:call events for the same callId
+                if (this.processedCallIds.has(offer.callId)) {
+                    return
+                }
+                // Only mark as processed when we have enc nodes (the primary offer)
+                if (offer.encNodes.length > 0) {
+                    this.processedCallIds.add(offer.callId)
+                    // Cleanup old callIds after 5 minutes
+                    setTimeout(() => this.processedCallIds.delete(offer.callId), 300000)
+                }
+
+                this.logger.log(
+                    `[${new Date().toISOString()}] [CallRecording] CB:call received: ${offer.callId} from ${offer.from} ` +
+                        `(${offer.encNodes.length} enc nodes, ${offer.relays.length} relays)`
+                )
+
+                // Prepare recording state
+                this.callRecorder!.prepareRecording(offer)
+
+                // Attempt to decrypt enc nodes via Signal Protocol to extract callKey (32 bytes)
+                if (offer.encNodes.length > 0) {
+                    await this.decryptCallKey(sock, offer)
+                }
+
+                // If autoAccept is enabled, accept the call and start recording
+                if (this.globalVendorArgs.callRecording?.autoAccept) {
+                    await this.handleAutoAcceptCall(sock, offer.callId, offer.from)
+                }
+            } catch (err: any) {
+                this.logger.log(`[${new Date().toISOString()}] [CallRecording] CB:call parse error: ${err.message}`)
+            }
+        })
+
+        // CB:ack,class:call — call acknowledgment with relay info
+        sock.ws.on('CB:ack,class:call', (packet: any) => {
+            try {
+                const callId = packet?.attrs?.['call-id'] ?? ''
+                const ackData = parseCallAckPacket(packet)
+
+                if (ackData.relays.length > 0 || ackData.relayKey) {
+                    this.logger.log(
+                        `[${new Date().toISOString()}] [CallRecording] CB:ack received: ${callId} ` +
+                            `(${ackData.relays.length} relays, key: ${ackData.relayKey ? 'yes' : 'no'})`
+                    )
+                    this.callRecorder!.updateRelays(callId, ackData.relays, ackData.relayKey, ackData.tokens)
+                }
+            } catch (err: any) {
+                this.logger.log(`[${new Date().toISOString()}] [CallRecording] CB:ack parse error: ${err.message}`)
+            }
+        })
+
+        this.logger.log(`[${new Date().toISOString()}] [CallRecording] Native recording hooks initialized`)
+    }
+
+    /**
+     * Attempt to decrypt enc nodes from call offer using Signal Protocol.
+     * Extracts the 32-byte callKey (SRTP master secret) and sets it on the recorder.
+     *
+     * Flow (verified from WA-Calls helper.ts decodePkmsg):
+     *   enc node ciphertext → Signal Protocol decrypt → protobuf decode → callKey (32 bytes)
+     */
+    private async decryptCallKey(sock: WASocket, offer: ParsedCallOffer): Promise<void> {
+        try {
+            const signalRepo = (sock as any).signalRepository
+            if (!signalRepo) {
+                this.logger.log(`[${new Date().toISOString()}] [CallRecording] No signalRepository available for decryption`)
+                return
+            }
+
+            // The from JID may be @lid format; try to resolve to @s.whatsapp.net for Signal sessions
+            let senderJid = offer.from
+            if (senderJid.includes('@lid')) {
+                try {
+                    const pn = await this.getPNForLID(senderJid)
+                    if (pn) {
+                        senderJid = pn
+                        this.logger.log(`[${new Date().toISOString()}] [CallRecording] Resolved LID → ${senderJid}`)
+                    }
+                } catch {
+                    // keep original JID
+                }
+            }
+
+            for (const encNode of offer.encNodes) {
+                const encType = encNode.type || 'pkmsg'
+                this.logger.log(
+                    `[${new Date().toISOString()}] [CallRecording] Attempting decrypt: type=${encType}, v=${encNode.version}, ` +
+                        `jid=${senderJid}, ciphertext=${encNode.ciphertext.length} bytes`
+                )
+
+                try {
+                    let decrypted: Uint8Array | null = null
+
+                    // Method 1: decryptMessage (Baileys v7+)
+                    if (!decrypted && signalRepo.decryptMessage) {
+                        try {
+                            decrypted = await signalRepo.decryptMessage({
+                                jid: senderJid,
+                                type: encType,
+                                ciphertext: encNode.ciphertext,
+                            })
+                        } catch (e: any) {
+                            this.logger.log(`[${new Date().toISOString()}] [CallRecording] decryptMessage failed: ${e.message}`)
+                        }
+                    }
+
+                    // Method 2: decryptSignalProto (older API)
+                    if (!decrypted && signalRepo.decryptSignalProto) {
+                        try {
+                            decrypted = await signalRepo.decryptSignalProto(senderJid, encType, encNode.ciphertext)
+                        } catch (e: any) {
+                            this.logger.log(`[${new Date().toISOString()}] [CallRecording] decryptSignalProto failed: ${e.message}`)
+                        }
+                    }
+
+                    // Method 3: Try with 'msg' type if 'pkmsg' failed
+                    if (!decrypted && encType === 'pkmsg') {
+                        if (signalRepo.decryptMessage) {
+                            try {
+                                decrypted = await signalRepo.decryptMessage({
+                                    jid: senderJid,
+                                    type: 'msg',
+                                    ciphertext: encNode.ciphertext,
+                                })
+                            } catch { /* ignore */ }
+                        }
+                        if (!decrypted && signalRepo.decryptSignalProto) {
+                            try {
+                                decrypted = await signalRepo.decryptSignalProto(senderJid, 'msg', encNode.ciphertext)
+                            } catch { /* ignore */ }
+                        }
+                    }
+
+                    if (!decrypted) {
+                        this.logger.log(`[${new Date().toISOString()}] [CallRecording] Could not decrypt enc node (type=${encType})`)
+                        continue
+                    }
+
+                    this.logger.log(
+                        `[${new Date().toISOString()}] [CallRecording] Decrypted ${decrypted.length} bytes, extracting callKey...`
+                    )
+
+                    // Extract callKey from decrypted protobuf
+                    const callKey = extractCallKeyFromDecryptedMessage(decrypted)
+                    if (callKey) {
+                        this.callRecorder!.setMasterSecret(offer.callId, callKey)
+                        this.logger.log(
+                            `[${new Date().toISOString()}] [CallRecording] callKey extracted for ${offer.callId} (${callKey.length} bytes)`
+                        )
+                        return
+                    }
+                } catch (decErr: any) {
+                    this.logger.log(
+                        `[${new Date().toISOString()}] [CallRecording] enc node decrypt attempt failed: ${decErr.message}`
+                    )
+                }
+            }
+
+            this.logger.log(
+                `[${new Date().toISOString()}] [CallRecording] Could not extract callKey from ${offer.encNodes.length} enc nodes for ${offer.callId}`
+            )
+        } catch (err: any) {
+            this.logger.log(`[${new Date().toISOString()}] [CallRecording] decryptCallKey error: ${err.message}`)
+        }
+    }
+
+    /**
+     * Auto-accept a call, send accept node, and start recording.
+     * Verified accept structure from WPPConnect wa-js accept.ts.
+     */
+    private async handleAutoAcceptCall(sock: WASocket, callId: string, from: string): Promise<void> {
+        try {
+            // Small delay to allow relay info to arrive via CB:ack
+            await new Promise((r) => setTimeout(r, 500))
+
+            // Send accept node (verified from WPPConnect accept.ts)
+            const accept = buildAcceptNode(callId, from, from)
+            await (sock as any).sendNode(accept)
+            this.logger.log(`[${new Date().toISOString()}] [CallRecording] Accept sent for ${callId}`)
+
+            // Wait for media session to establish
+            await new Promise((r) => setTimeout(r, 300))
+
+            // Start recording (connects UDP to relay, starts FFmpeg)
+            const started = await this.callRecorder!.startRecording(callId)
+            if (started) {
+                this.logger.log(`[${new Date().toISOString()}] [CallRecording] Recording active for ${callId}`)
+            }
+        } catch (err: any) {
+            this.logger.log(`[${new Date().toISOString()}] [CallRecording] Auto-accept error: ${err.message}`)
+        }
+    }
+
+    /**
      * Iniciar todo Bailey
      */
     protected initVendor = async () => {
@@ -321,6 +551,12 @@ class BaileysProvider extends ProviderClass<WASocket> {
             })
 
             this.vendor = sock
+
+            // Initialize native call recording hooks if enabled
+            if (this.globalVendorArgs.callRecording?.enabled && this.callRecorder) {
+                this.initNativeCallRecording(sock)
+            }
+
             if (this.globalVendorArgs.usePairingCode && !sock.authState.creds.registered) {
                 if (this.globalVendorArgs.phoneNumber) {
                     const phoneNumberClean = utils.removePlus(this.globalVendorArgs.phoneNumber)
@@ -710,16 +946,76 @@ class BaileysProvider extends ProviderClass<WASocket> {
         {
             event: 'call',
             func: async ([call]) => {
+                const from = baileyCleanNumber(call.from, true)
+
                 if (call.status === 'offer') {
+                    const callRecord: CallRecord = {
+                        callId: call.id,
+                        from,
+                        status: 'offer',
+                        startedAt: Date.now(),
+                    }
+                    this.activeCalls.set(call.id, callRecord)
+
                     const payload = {
-                        from: baileyCleanNumber(call.from, true),
+                        from,
                         body: utils.generateRefProvider('_event_call_'),
                         call,
+                        callRecord,
                     }
 
                     this.emit('message', payload)
-                    // Opcional: Rechazar automáticamente la llamada
-                    // await this.vendor.rejectCall(call.id, call.from)
+                }
+
+                if (call.status === 'reject' || call.status === 'timeout') {
+                    const record = this.activeCalls.get(call.id)
+                    if (record) {
+                        record.status = call.status as CallRecord['status']
+                        record.endedAt = Date.now()
+                        record.duration = Math.floor((record.endedAt - record.startedAt) / 1000)
+
+                        // Stop native recording if active
+                        if (this.callRecorder?.isRecording(call.id)) {
+                            const filePath = await this.callRecorder.stopRecording(call.id)
+                            if (filePath) record.filePath = filePath
+                        }
+
+                        await this.saveCallRecord(record)
+                        this.activeCalls.delete(call.id)
+                    }
+                }
+
+                if (call.status === 'accept') {
+                    const record = this.activeCalls.get(call.id)
+                    if (record) {
+                        record.status = 'accept'
+
+                        // Start recording when call is accepted (if not auto-accept)
+                        if (this.callRecorder && !this.callRecorder.isRecording(call.id)) {
+                            await this.callRecorder.startRecording(call.id)
+                        }
+                    }
+                }
+
+                if (call.status === 'terminate') {
+                    const record = this.activeCalls.get(call.id)
+                    if (record) {
+                        record.status = 'terminate'
+                        record.endedAt = Date.now()
+                        record.duration = Math.floor((record.endedAt - record.startedAt) / 1000)
+
+                        // Stop native recording and get output file
+                        if (this.callRecorder?.isRecording(call.id)) {
+                            const filePath = await this.callRecorder.stopRecording(call.id)
+                            if (filePath) {
+                                record.filePath = filePath
+                                record.format = this.getCallRecordFormat()
+                            }
+                        }
+
+                        await this.saveCallRecord(record)
+                        this.activeCalls.delete(call.id)
+                    }
                 }
             },
         },
@@ -1076,6 +1372,126 @@ class BaileysProvider extends ProviderClass<WASocket> {
         const pathFile = join(options?.path ?? tmpdir(), fileName)
         await writeFile(pathFile, buffer)
         return resolve(pathFile)
+    }
+
+    /**
+     * Get the path for call recordings
+     */
+    private getCallRecordPath(): string {
+        return this.globalVendorArgs.callRecording?.path ?? join(process.cwd(), 'call_recordings')
+    }
+
+    /**
+     * Get the configured call record format
+     */
+    private getCallRecordFormat(): CallRecordFormat {
+        return this.globalVendorArgs.callRecording?.format ?? 'wav'
+    }
+
+    /**
+     * Save a call record metadata file (JSON) to the recordings directory.
+     * The filePath field indicates where an audio file would be stored if
+     * an external recording integration provides one.
+     */
+    private async saveCallRecord(record: CallRecord): Promise<void> {
+        if (!this.globalVendorArgs.callRecording?.enabled) return
+
+        const recordPath = this.getCallRecordPath()
+        if (!existsSync(recordPath)) {
+            mkdirSync(recordPath, { recursive: true })
+        }
+
+        const format = this.getCallRecordFormat()
+        const audioFileName = `call_${record.from}_${record.callId}_${record.startedAt}.${format}`
+        record.format = format
+        record.filePath = join(recordPath, audioFileName)
+
+        const metadataPath = join(recordPath, `call_${record.from}_${record.callId}_${record.startedAt}.json`)
+        await writeFile(metadataPath, JSON.stringify(record, null, 2))
+
+        this.logger.log(
+            `[${new Date().toISOString()}] Call record saved: ${metadataPath} | from=${record.from} duration=${record.duration ?? 0}s`
+        )
+    }
+
+    /**
+     * Reject an incoming call by its ID and caller JID
+     * @param callId - The call ID
+     * @param callFrom - The caller's JID
+     */
+    rejectCall = async (callId: string, callFrom: string): Promise<void> => {
+        await this.vendor.rejectCall(callId, callFrom)
+        const record = this.activeCalls.get(callId)
+        if (record) {
+            record.status = 'reject'
+            record.endedAt = Date.now()
+            record.duration = Math.floor((record.endedAt - record.startedAt) / 1000)
+            if (this.callRecorder?.isRecording(callId)) {
+                await this.callRecorder.stopRecording(callId)
+            }
+            await this.saveCallRecord(record)
+            this.activeCalls.delete(callId)
+        }
+    }
+
+    /**
+     * Manually start recording an active call.
+     * The call must have been detected via the 'call' event first.
+     * @param callId - The call ID to record
+     * @returns true if recording started, false otherwise
+     */
+    startCallRecording = async (callId: string): Promise<boolean> => {
+        if (!this.callRecorder) return false
+        return this.callRecorder.startRecording(callId)
+    }
+
+    /**
+     * Manually stop recording a call and get the output file path.
+     * @param callId - The call ID
+     * @returns Path to the recorded file, or null
+     */
+    stopCallRecording = async (callId: string): Promise<string | null> => {
+        if (!this.callRecorder) return null
+        return this.callRecorder.stopRecording(callId)
+    }
+
+    /**
+     * Get all saved call record metadata from the recordings directory
+     * @returns Array of CallRecord objects
+     */
+    getCallHistory = async (): Promise<CallRecord[]> => {
+        const recordPath = this.getCallRecordPath()
+        if (!existsSync(recordPath)) return []
+
+        const files = await readdir(recordPath)
+        const jsonFiles = files.filter((f) => f.endsWith('.json'))
+
+        const records: CallRecord[] = []
+        for (const file of jsonFiles) {
+            try {
+                const content = await readFile(join(recordPath, file), 'utf-8')
+                records.push(JSON.parse(content))
+            } catch {
+                // skip malformed files
+            }
+        }
+
+        return records.sort((a, b) => b.startedAt - a.startedAt)
+    }
+
+    /**
+     * Get info about a currently active call
+     * @param callId - The call ID
+     */
+    getActiveCall = (callId: string): CallRecord | undefined => {
+        return this.activeCalls.get(callId)
+    }
+
+    /**
+     * Get all currently active calls
+     */
+    getActiveCalls = (): CallRecord[] => {
+        return Array.from(this.activeCalls.values())
     }
 
     private shouldReconnect(statusCode: number): boolean {
