@@ -41,6 +41,7 @@ export const PROVIDER_LIST: Provider[] = [
     { value: 'gupshup', label: 'Gupshup' },
     { value: 'gohighlevel', label: 'GoHighLevel' },
     { value: 'email', label: 'Email', hint: 'IMAP/SMTP' },
+    { value: 'gmail', label: 'Gmail', hint: 'OAuth2' },
 ]
 
 export const PROVIDER_DATA: ValueLabel[] = [
